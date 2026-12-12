@@ -5,7 +5,8 @@
         {
             "name": "bread-compact-wifi-lcd",
             "sdkconfig_append": [
-                "CONFIG_LCD_ST7789_240X320=y"
+                "CONFIG_LCD_ST7789_240X240_7PIN=y",
+                "CONFIG_OTA_URL=\"http://192.168.31.102:8003/xiaozhi/ota/\""
             ]
         }
     ]

@@ -6,7 +6,6 @@
 #include "button.h"
 #include "config.h"
 #include "mcp_server.h"
-#include "lamp_controller.h"
 #include "led/single_led.h"
 
 #include <esp_log.h>
@@ -15,6 +14,12 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
+#include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <esp_timer.h>
+#include <esp_sleep.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
 #include "esp_lcd_ili9341.h"
@@ -58,6 +63,192 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
 #endif
  
 #define TAG "CompactWifiBoardLCD"
+
+// ===== Wali: control de los 2 motores del K-720 con el TB6612FNG =====
+class WaliMotors {
+private:
+    esp_timer_handle_t stop_timer_ = nullptr;
+    bool moving_ = false;
+    const char* last_action_ = "quieto";
+
+    static void ConfigOutput(gpio_num_t pin) {
+        gpio_config_t cfg = {};
+        cfg.pin_bit_mask = (1ULL << pin);
+        cfg.mode = GPIO_MODE_OUTPUT;
+        cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+        cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        cfg.intr_type = GPIO_INTR_DISABLE;
+        ESP_ERROR_CHECK(gpio_config(&cfg));
+        gpio_set_level(pin, 0);
+    }
+
+    static void SetMotor(gpio_num_t in1, gpio_num_t in2, ledc_channel_t ch, int speed, bool invert) {
+        if (invert) speed = -speed;
+        if (speed > 100) speed = 100;
+        if (speed < -100) speed = -100;
+        if (speed > 0) {
+            gpio_set_level(in1, 1);
+            gpio_set_level(in2, 0);
+        } else if (speed < 0) {
+            gpio_set_level(in1, 0);
+            gpio_set_level(in2, 1);
+        } else {
+            gpio_set_level(in1, 0);
+            gpio_set_level(in2, 0);
+        }
+        uint32_t duty = (uint32_t)((speed < 0 ? -speed : speed) * 1023 / 100);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch);
+    }
+
+    static void StopTimerCb(void* arg) {
+        static_cast<WaliMotors*>(arg)->Stop();
+    }
+
+public:
+    WaliMotors() {
+        ConfigOutput(MOTOR_STBY_GPIO);
+        ConfigOutput(MOTOR_AIN1_GPIO);
+        ConfigOutput(MOTOR_AIN2_GPIO);
+        ConfigOutput(MOTOR_BIN1_GPIO);
+        ConfigOutput(MOTOR_BIN2_GPIO);
+
+        ledc_timer_config_t timer = {};
+        timer.speed_mode = LEDC_LOW_SPEED_MODE;
+        timer.duty_resolution = LEDC_TIMER_10_BIT;
+        timer.timer_num = LEDC_TIMER_1;
+        timer.freq_hz = 20000;
+        timer.clk_cfg = LEDC_AUTO_CLK;
+        ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+        ledc_channel_config_t cha = {};
+        cha.gpio_num = MOTOR_PWMA_GPIO;
+        cha.speed_mode = LEDC_LOW_SPEED_MODE;
+        cha.channel = LEDC_CHANNEL_1;
+        cha.intr_type = LEDC_INTR_DISABLE;
+        cha.timer_sel = LEDC_TIMER_1;
+        cha.duty = 0;
+        cha.hpoint = 0;
+        ESP_ERROR_CHECK(ledc_channel_config(&cha));
+
+        ledc_channel_config_t chb = cha;
+        chb.gpio_num = MOTOR_PWMB_GPIO;
+        chb.channel = LEDC_CHANNEL_2;
+        ESP_ERROR_CHECK(ledc_channel_config(&chb));
+
+        esp_timer_create_args_t targs = {};
+        targs.callback = &WaliMotors::StopTimerCb;
+        targs.arg = this;
+        targs.name = "wali_stop";
+        ESP_ERROR_CHECK(esp_timer_create(&targs, &stop_timer_));
+
+        RegisterTools();
+    }
+
+    void Drive(int left, int right, int seconds, const char* action) {
+        esp_timer_stop(stop_timer_);
+        gpio_set_level(MOTOR_STBY_GPIO, 1);
+        SetMotor(MOTOR_AIN1_GPIO, MOTOR_AIN2_GPIO, LEDC_CHANNEL_1, left, MOTOR_A_INVERT);
+        SetMotor(MOTOR_BIN1_GPIO, MOTOR_BIN2_GPIO, LEDC_CHANNEL_2, right, MOTOR_B_INVERT);
+        moving_ = true;
+        last_action_ = action;
+        if (seconds < 1) seconds = 1;
+        if (seconds > 10) seconds = 10;
+        esp_timer_start_once(stop_timer_, (uint64_t)seconds * 1000000ULL);
+    }
+
+    void Stop() {
+        SetMotor(MOTOR_AIN1_GPIO, MOTOR_AIN2_GPIO, LEDC_CHANNEL_1, 0, false);
+        SetMotor(MOTOR_BIN1_GPIO, MOTOR_BIN2_GPIO, LEDC_CHANNEL_2, 0, false);
+        gpio_set_level(MOTOR_STBY_GPIO, 0);
+        moving_ = false;
+        last_action_ = "quieto";
+    }
+
+    void RegisterTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool("self.robot.move_forward",
+            "Camina hacia adelante. Usalo cuando Brian diga adelante, avanza, ven o camina.",
+            PropertyList({
+                Property("seconds", kPropertyTypeInteger, 2, 1, 10),
+                Property("speed", kPropertyTypeInteger, 80, 30, 100)
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                int s = p["speed"].value<int>();
+                Drive(s, s, p["seconds"].value<int>(), "adelante");
+                return true;
+            });
+
+        mcp.AddTool("self.robot.move_backward",
+            "Camina hacia atras. Usalo cuando Brian diga atras, retrocede o hazte para atras.",
+            PropertyList({
+                Property("seconds", kPropertyTypeInteger, 2, 1, 10),
+                Property("speed", kPropertyTypeInteger, 80, 30, 100)
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                int s = p["speed"].value<int>();
+                Drive(-s, -s, p["seconds"].value<int>(), "atras");
+                return true;
+            });
+
+        mcp.AddTool("self.robot.turn_left",
+            "Gira a la izquierda sobre su lugar. Usalo cuando Brian diga izquierda o voltea a la izquierda.",
+            PropertyList({
+                Property("seconds", kPropertyTypeInteger, 1, 1, 10),
+                Property("speed", kPropertyTypeInteger, 80, 30, 100)
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                int s = p["speed"].value<int>();
+                Drive(-s, s, p["seconds"].value<int>(), "izquierda");
+                return true;
+            });
+
+        mcp.AddTool("self.robot.turn_right",
+            "Gira a la derecha sobre su lugar. Usalo cuando Brian diga derecha o voltea a la derecha.",
+            PropertyList({
+                Property("seconds", kPropertyTypeInteger, 1, 1, 10),
+                Property("speed", kPropertyTypeInteger, 80, 30, 100)
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                int s = p["speed"].value<int>();
+                Drive(s, -s, p["seconds"].value<int>(), "derecha");
+                return true;
+            });
+
+        mcp.AddTool("self.robot.stop",
+            "Se detiene de inmediato. Usalo cuando Brian diga alto, para, detente o quieto.",
+            PropertyList(),
+            [this](const PropertyList& p) -> ReturnValue {
+                esp_timer_stop(stop_timer_);
+                Stop();
+                return true;
+            });
+
+        mcp.AddTool("self.robot.get_state",
+            "Dice si el robot se esta moviendo y cual fue su ultimo movimiento.",
+            PropertyList(),
+            [this](const PropertyList& p) -> ReturnValue {
+                return std::string("{\"moving\": ") + (moving_ ? "true" : "false") +
+                       ", \"action\": \"" + last_action_ + "\"}";
+            });
+
+        mcp.AddTool("self.robot.sleep",
+            "Apaga al robot (modo dormir). Usalo cuando Brian diga apagate, a dormir o descansa. "
+            "Despide a Brian antes de llamarlo. Se despierta con el boton BOOT.",
+            PropertyList(),
+            [this](const PropertyList& p) -> ReturnValue {
+                esp_timer_stop(stop_timer_);
+                Stop();
+                xTaskCreate([](void*) {
+                    vTaskDelay(pdMS_TO_TICKS(4000));
+                    esp_sleep_enable_ext0_wakeup(BOOT_BUTTON_GPIO, 0);
+                    esp_deep_sleep_start();
+                }, "wali_sleep", 2048, nullptr, 5, nullptr);
+                return true;
+            });
+    }
+};
 
 class CompactWifiBoardLCD : public WifiBoard {
 private:
@@ -135,7 +326,7 @@ private:
 
     // 物联网初始化，添加对 AI 可见设备
     void InitializeTools() {
-        static LampController lamp(LAMP_GPIO);
+        static WaliMotors motors;
     }
 
 public:

@@ -42,6 +42,18 @@
 #define DISPLAY_RST_PIN       GPIO_NUM_45
 #define DISPLAY_CS_PIN        GPIO_NUM_41
 
+// ===== Wali (Steren K-720): driver de motores TB6612FNG =====
+#define MOTOR_STBY_GPIO   GPIO_NUM_1
+#define MOTOR_AIN1_GPIO   GPIO_NUM_9
+#define MOTOR_AIN2_GPIO   GPIO_NUM_10
+#define MOTOR_PWMA_GPIO   GPIO_NUM_11
+#define MOTOR_BIN1_GPIO   GPIO_NUM_12
+#define MOTOR_BIN2_GPIO   GPIO_NUM_13
+#define MOTOR_PWMB_GPIO   GPIO_NUM_14
+// Si un motor gira al reves, cambia su valor a true y vuelve a compilar
+#define MOTOR_A_INVERT    false
+#define MOTOR_B_INVERT    false
+
 
 #ifdef CONFIG_LCD_ST7789_240X320
 #define LCD_TYPE_ST7789_SERIAL
